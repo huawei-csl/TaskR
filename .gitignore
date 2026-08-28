@@ -6,3 +6,4 @@ atlas_*.sh
 **/matrix/
 **/__pycache__/
 **/ovni/
+**/tracr/

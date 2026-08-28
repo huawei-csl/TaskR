@@ -11,6 +11,25 @@ ___________              __   __________
 
 TaskR is a lightweight dependency-driven tasking runtime system based entirely on function calls to the [HiCR API](https://github.com/Algebraic-Programming/HiCR)
 
+## Instrumentation (TraCR)
+
+TaskR can trace its runtime behavior (task execution, polling, worker suspension) with [TraCR](https://github.com/Algebraic-Programming/TraCR):
+
+```bash
+meson setup build -DbuildInstrumentation=true ...
+```
+
+An instrumented run writes a `tracr/` folder into the working directory. Convert it with the `tracr_process` tool (built alongside TaskR) into the format of your choice:
+
+```bash
+# Perfetto (open in https://ui.perfetto.dev), Paraver, or a terminal dump
+./build/extern/tracr/postprocessing/tracr_process tracr/ perfetto
+```
+
+Each worker appears as its own named track with `executing` (annotated with the task id), `polling`, `suspended`, `resumed` and `finished` states.
+
+Note: tracing requires workers pinned to their own OS thread, i.e. the `pthreads` processing unit backend. With other backends (e.g. nOS-V), instrumentation automatically stays off.
+
 ## License
 
 Copyright 2025 Huawei Technologies Co., Ltd.
