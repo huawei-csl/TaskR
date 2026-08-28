@@ -34,8 +34,8 @@
 #include <hicr/frontends/tasking/common.hpp>
 #include <hicr/frontends/tasking/tasking.hpp>
 
-#ifdef ENABLE_INSTRUMENTATION
-  #include <tracr.hpp>
+#ifdef ENABLE_TRACR
+  #include <tracr/tracr.hpp>
 #endif
 
 #include "queue.hpp"
@@ -48,39 +48,39 @@ namespace taskr
 {
 
 /**
- * Thread indices for the TraCR thread markers 
+ * TraCR eventIds of the marker types used by the TaskR runtime
  */
 struct ThreadIndices
 {
   /**
-   * thread idx exec_task
+   * eventId of the "executing" marker
    */
-  size_t exec_task;
+  uint16_t exec_task;
 
   /**
-   * thread idx exec_serv
+   * eventId of the "executing a service" marker
    */
-  size_t exec_serv;
+  uint16_t exec_serv;
 
   /**
-   * thread idx polling
+   * eventId of the "polling" marker
    */
-  size_t polling;
+  uint16_t polling;
 
   /**
-   * thread idx suspending
+   * eventId of the "suspended" marker
    */
-  size_t suspending;
+  uint16_t suspending;
 
   /**
-   * thread idx resuming
+   * eventId of the "resumed" marker
    */
-  size_t resuming;
+  uint16_t resuming;
 
   /**
-   * thread idx finished
+   * eventId of the "finished" marker
    */
-  size_t finished;
+  uint16_t finished;
 };
 
 /**
@@ -129,23 +129,26 @@ class Runtime
       _workerComputeManager(workerComputeManager),
       _computeResources(computeResources)
   {
-#ifdef ENABLE_INSTRUMENTATION
-    // This is to check if ovni has been already initialized by nOS-V
-    bool external_init_ = (dynamic_cast<HiCR::backend::pthreads::ComputeManager *>(_workerComputeManager) == nullptr) ? true : false;
+#ifdef ENABLE_TRACR
+    // TraCR traces each OS thread separately, so it requires workers pinned to their own
+    // OS thread (pthreads backend). With other worker backends (e.g. nOS-V), workers may
+    // migrate between OS threads, hence instrumentation stays disabled for them.
+    // Only the first active TaskR runtime in the process is instrumented.
+    _instrumentationActive = (dynamic_cast<HiCR::backend::pthreads::ComputeManager *>(_workerComputeManager) != nullptr) && (INSTRUMENTATION_PROC_EXISTS() == false);
 
-    // TraCR start tracing
-    INSTRUMENTATION_START(external_init_);
+    if (_instrumentationActive)
+    {
+      // TraCR start tracing (this also registers the calling (main) thread)
+      INSTRUMENTATION_START();
 
-    // TraCR initialize marker type
-    INSTRUMENTATION_THREAD_MARK_INIT(0);
-
-    // TraCR marker types with the given string messages
-    thread_idx.exec_task  = INSTRUMENTATION_THREAD_MARK_ADD(MARK_COLOR_GREEN, "executing");
-    thread_idx.exec_serv  = INSTRUMENTATION_THREAD_MARK_ADD(MARK_COLOR_CYAN, "executing a service");
-    thread_idx.polling    = INSTRUMENTATION_THREAD_MARK_ADD(MARK_COLOR_NAVY, "polling");
-    thread_idx.suspending = INSTRUMENTATION_THREAD_MARK_ADD(MARK_COLOR_LIGHT_GRAY, "suspended");
-    thread_idx.resuming   = INSTRUMENTATION_THREAD_MARK_ADD(MARK_COLOR_LIGHT_GREEN, "resumed");
-    thread_idx.finished   = INSTRUMENTATION_THREAD_MARK_ADD(MARK_COLOR_YELLOW, "finished");
+      // TraCR marker types with the given string messages
+      thread_idx.exec_task  = INSTRUMENTATION_MARK_W_COLOR_ADD("executing", MARK_COLOR_GREEN);
+      thread_idx.exec_serv  = INSTRUMENTATION_MARK_W_COLOR_ADD("executing a service", MARK_COLOR_CYAN);
+      thread_idx.polling    = INSTRUMENTATION_MARK_W_COLOR_ADD("polling", MARK_COLOR_NAVY);
+      thread_idx.suspending = INSTRUMENTATION_MARK_W_COLOR_ADD("suspended", MARK_COLOR_LIGHT_GRAY);
+      thread_idx.resuming   = INSTRUMENTATION_MARK_W_COLOR_ADD("resumed", MARK_COLOR_LIGHT_GREEN);
+      thread_idx.finished   = INSTRUMENTATION_MARK_W_COLOR_ADD("finished", MARK_COLOR_YELLOW);
+    }
 #endif
 
     // Creating internal tasks
@@ -383,9 +386,13 @@ class Runtime
     // Set state back to initialized
     _state = state_t::initialized;
 
-#ifdef ENABLE_INSTRUMENTATION
-    // TraCR set trace of the main thread being finished
-    INSTRUMENTATION_THREAD_MARK_SET(thread_idx.finished);
+#ifdef ENABLE_TRACR
+    if (_instrumentationActive)
+    {
+      // TraCR set trace of the main thread being finished (and close its channel)
+      INSTRUMENTATION_MARK_SET(MAIN_CHANNEL_ID, thread_idx.finished, UINT32_MAX);
+      INSTRUMENTATION_MARK_RESET(MAIN_CHANNEL_ID);
+    }
 #endif
   }
 
@@ -399,17 +406,29 @@ class Runtime
     if (_state == state_t::uninitialized) HICR_THROW_LOGIC("Trying to finalize TaskR, but it is currently not initialized");
     if (_state == state_t::running) HICR_THROW_LOGIC("Trying to finalize TaskR, but it is currently running. You need to run 'await' first to make sure it has stopped.");
 
+#ifdef ENABLE_TRACR
+    if (_instrumentationActive)
+    {
+      // Human-readable channel names for the visualization (channel = worker)
+      nlohmann::json channelNames = nlohmann::json::array();
+      channelNames.push_back("main");
+      for (size_t i = 0; i < _serviceWorkers.size(); i++) channelNames.push_back("service_worker_" + std::to_string(i));
+      for (size_t i = 0; i < _taskWorkers.size(); i++) channelNames.push_back("task_worker_" + std::to_string(i));
+      INSTRUMENTATION_ADD_CHANNEL_NAMES(channelNames);
+
+      // TraCR stop tracing (flushes the traces and writes the metadata file)
+      INSTRUMENTATION_END();
+
+      _instrumentationActive = false;
+    }
+#endif
+
     // Clearing created workers
     _serviceWorkers.clear();
     _taskWorkers.clear();
 
     // Setting state back to uninitialized
     _state = state_t::uninitialized;
-
-#ifdef ENABLE_INSTRUMENTATION
-    // TraCR stop tracing
-    INSTRUMENTATION_END();
-#endif
   }
 
   /**
@@ -473,6 +492,22 @@ class Runtime
 
   private:
 
+#ifdef ENABLE_TRACR
+  /**
+   * Records a worker state transition with TraCR. Repeats of the current state are
+   * skipped so that the tight polling loop does not flood the trace buffer.
+   *
+   * @param[in] eventId The marker type of the state to record
+   * @param[in] extraId Optional extra information (e.g. the task id); forces the record
+   */
+  __INLINE__ void instrumentWorkerState(const uint16_t eventId, const uint32_t extraId = UINT32_MAX)
+  {
+    if (extraId == UINT32_MAX && _tl_lastEventId == eventId) return;
+    _tl_lastEventId = eventId;
+    INSTRUMENTATION_MARK_SET(_tl_channelId, eventId, extraId);
+  }
+#endif
+
   __INLINE__ void tryRunService(Service *const service)
   {
     // Checking if service is enabled
@@ -482,8 +517,8 @@ class Runtime
       if (service->isActive())
       {
 // TraCR set trace of thread executing a service
-#ifdef ENABLE_INSTRUMENTATION
-        INSTRUMENTATION_THREAD_MARK_SET(thread_idx.exec_serv);
+#ifdef ENABLE_TRACR
+        if (_instrumentationActive) instrumentWorkerState(thread_idx.exec_serv);
 #endif
 
         // Now run service
@@ -494,9 +529,10 @@ class Runtime
 
   __INLINE__ taskr::Task *serviceWorkerLoop(const workerId_t serviceWorkerId)
   {
-#ifdef ENABLE_INSTRUMENTATION
-    // TraCR set trace of thread polling
-    INSTRUMENTATION_THREAD_MARK_SET(thread_idx.polling);
+#ifdef ENABLE_TRACR
+    // Remember this worker's TraCR channel and set trace of thread polling
+    _tl_channelId = static_cast<uint16_t>(1 + serviceWorkerId);
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.polling);
 #endif
 
     // Getting worker pointer
@@ -527,9 +563,10 @@ class Runtime
 
   __INLINE__ taskr::Task *taskWorkerLoop(const workerId_t taskWorkerId)
   {
-#ifdef ENABLE_INSTRUMENTATION
-    // TraCR set trace of thread polling
-    INSTRUMENTATION_THREAD_MARK_SET(thread_idx.polling);
+#ifdef ENABLE_TRACR
+    // Remember this worker's TraCR channel and set trace of thread polling
+    _tl_channelId = static_cast<uint16_t>(1 + _serviceWorkerCount + taskWorkerId);
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.polling);
 #endif
 
     // The worker is once again active
@@ -673,6 +710,11 @@ class Runtime
     // Getting TaskR task pointer
     auto taskrTask = (taskr::Task *)task;
 
+#ifdef ENABLE_TRACR
+    // TraCR set trace of thread executing a task (annotated with the task id)
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.exec_task, static_cast<uint32_t>(taskrTask->getTaskId()));
+#endif
+
     // If defined, trigger user-defined event
     _taskCallbackMap.trigger(taskrTask, HiCR::tasking::Task::callback_t::onTaskExecute);
   }
@@ -681,6 +723,11 @@ class Runtime
   {
     // Getting TaskR task pointer
     auto taskrTask = (taskr::Task *)task;
+
+#ifdef ENABLE_TRACR
+    // TraCR set trace of thread going back to polling
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.polling);
+#endif
 
     // Setting task as finished task
     setFinishedTask(taskrTask);
@@ -697,6 +744,11 @@ class Runtime
     // Getting TaskR task pointer
     auto taskrTask = (taskr::Task *)task;
 
+#ifdef ENABLE_TRACR
+    // TraCR set trace of thread going back to polling
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.polling);
+#endif
+
     // If defined, trigger user-defined event
     this->_taskCallbackMap.trigger(taskrTask, HiCR::tasking::Task::callback_t::onTaskSuspend);
   }
@@ -712,9 +764,13 @@ class Runtime
 
   __INLINE__ void onWorkerStartCallback(HiCR::tasking::Worker *const worker)
   {
-#ifdef ENABLE_INSTRUMENTATION
-    // TraCR initialize the thread
-    INSTRUMENTATION_THREAD_INIT();
+#ifdef ENABLE_TRACR
+    // TraCR initialize the worker thread
+    if (_instrumentationActive)
+    {
+      INSTRUMENTATION_THREAD_INIT();
+      _tl_lastEventId = UINT16_MAX;
+    }
 #endif
 
     // Getting TaskR worker pointer
@@ -729,9 +785,9 @@ class Runtime
     // Getting TaskR worker pointer
     auto taskrWorker = (taskr::Worker *)worker;
 
-#ifdef ENABLE_INSTRUMENTATION
+#ifdef ENABLE_TRACR
     // TraCR set trace of thread suspended
-    INSTRUMENTATION_THREAD_MARK_SET(thread_idx.suspending);
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.suspending);
 #endif
 
     // If defined, trigger user-defined event
@@ -743,9 +799,9 @@ class Runtime
     // Getting TaskR worker pointer
     auto taskrWorker = (taskr::Worker *)worker;
 
-#ifdef ENABLE_INSTRUMENTATION
+#ifdef ENABLE_TRACR
     // TraCR set trace of thread resumed
-    INSTRUMENTATION_THREAD_MARK_SET(thread_idx.resuming);
+    if (_instrumentationActive) instrumentWorkerState(thread_idx.resuming);
 #endif
 
     // If defined, trigger user-defined event
@@ -757,12 +813,16 @@ class Runtime
     // Getting TaskR worker pointer
     auto taskrWorker = (taskr::Worker *)worker;
 
-#ifdef ENABLE_INSTRUMENTATION
-    // Set the marker of this thread to be finished
-    INSTRUMENTATION_THREAD_MARK_SET(thread_idx.finished);
+#ifdef ENABLE_TRACR
+    if (_instrumentationActive)
+    {
+      // Set the marker of this thread to be finished (and close its channel)
+      instrumentWorkerState(thread_idx.finished);
+      INSTRUMENTATION_MARK_RESET(_tl_channelId);
 
-    // TraCR end thread (only if backend is not nOS-V)
-    INSTRUMENTATION_THREAD_END();
+      // TraCR flush and finalize this worker thread
+      INSTRUMENTATION_THREAD_FINALIZE();
+    }
 #endif
 
     // If defined, trigger user-defined event
@@ -900,9 +960,29 @@ class Runtime
   bool _finishOnLastTask;
 
   /**
-   * TraCR thread indices
+   * TraCR eventIds of the runtime's marker types
    */
   ThreadIndices thread_idx;
+
+  /**
+   * TraCR channel of the main thread (workers use 1 + their worker index)
+   */
+  static constexpr uint16_t MAIN_CHANNEL_ID = 0;
+
+  /**
+   * Whether TraCR is tracing this runtime (requires the pthreads worker backend)
+   */
+  bool _instrumentationActive = false;
+
+  /**
+   * TraCR channel of the worker running on this thread (set by the worker loops)
+   */
+  inline static thread_local uint16_t _tl_channelId = MAIN_CHANNEL_ID;
+
+  /**
+   * The last worker state recorded on this thread (used to skip repeated records)
+   */
+  inline static thread_local uint16_t _tl_lastEventId = UINT16_MAX;
 }; // class Runtime
 
 } // namespace taskr

@@ -19,10 +19,6 @@
 
 #include <taskr/taskr.hpp>
 
-#ifdef ENABLE_INSTRUMENTATION
-  #include <tracr.hpp>
-#endif
-
 #define mytype float
 
 /**
@@ -30,10 +26,6 @@
  */
 void matmul(taskr::Task *)
 {
-#ifdef ENABLE_INSTRUMENTATION
-  INSTRUMENTATION_VMARKER_SET(MARK_COLOR_RED);
-#endif
-
   const size_t N = 200;
 
   // Allocate memory
@@ -64,10 +56,6 @@ void matmul(taskr::Task *)
   free((mytype *)A);
   free((mytype *)B);
   free((mytype *)C);
-
-#ifdef ENABLE_INSTRUMENTATION
-  INSTRUMENTATION_VMARKER_RESET();
-#endif
 }
 
 PYBIND11_MODULE(cpp_matmul, m)

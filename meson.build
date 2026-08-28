@@ -80,7 +80,11 @@ if get_option('buildInstrumentation')
   InstrumentationBuildDep = InstrumentationProject.get_variable('InstrumentationBuildDep')
   taskrDependencies += InstrumentationBuildDep
 
-  add_project_arguments('-DENABLE_INSTRUMENTATION', language: 'cpp')
+  add_project_arguments('-DENABLE_TRACR', language: 'cpp')
+
+  # Wrap around (overwriting the oldest entries) when a trace buffer is full,
+  # instead of aborting the application (TraCR's default policy)
+  add_project_arguments('-DTRACR_POLICY_PERIODIC', language: 'cpp')
 
   # uncomment this to enable debug prints of TraCR
   # add_project_arguments('-DENABLE_DEBUG', language: 'cpp')
